@@ -131,12 +131,20 @@ def plan_delivery_route(hub: Tuple[int, int],
         failed = [i + 1 for i, s in enumerate(segments) if not s["found"]]
         msg = f"Route partially failed at segment(s) {failed}."
 
+    dropoff_idx = 0
+    pickup_idx = 0
+    if all_found:
+        pickup_idx = len(seg1["path"]) - 1
+        dropoff_idx = len(seg1["path"]) - 1 + len(seg2["path"]) - 1
+
     return {
         "found": all_found,
         "path": combined_path,
         "cost": round(total_cost, 2),
         "explored": total_explored,
         "segments": segments,
+        "pickup_idx": pickup_idx,
+        "dropoff_idx": dropoff_idx,
         "message": msg,
     }
 

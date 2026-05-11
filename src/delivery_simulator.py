@@ -25,6 +25,8 @@ class Drone:
     delivery_id: Optional[int] = None
     battery: float = 100.0
     anomaly: Optional[str] = None
+    pickup_idx: int = -1
+    dropoff_idx: int = -1
 
     def __post_init__(self):
         self.position = self.home_hub
@@ -36,7 +38,7 @@ class Delivery:
     pickup: Tuple[int, int]
     dropoff: Tuple[int, int]
     weight_kg: float
-    status: str = "pending"   # pending, in_transit, completed, delayed, failed
+    status: str = "pending"   # pending, assigned, in_transit, completed, delayed, failed
     assigned_drone: Optional[str] = None
 
 
@@ -140,13 +142,16 @@ class SimulationEngine:
             if route_result["found"]:
                 best_drone.route = route_result["path"]
                 best_drone.route_idx = 0
+                best_drone.pickup_idx = route_result.get("pickup_idx", -1)
+                best_drone.dropoff_idx = route_result.get("dropoff_idx", -1)
                 best_drone.status = "en_route"
                 best_drone.delivery_id = delivery.delivery_id
                 delivery.assigned_drone = best_drone.drone_id
-                delivery.status = "in_transit"
+                delivery.status = "assigned"
                 idle_drones.remove(best_drone)
                 self._log(
                     f"Delivery {delivery.delivery_id} assigned to {best_drone.drone_id} "
+                    f"(Pickup: {delivery.pickup} → Dropoff: {delivery.dropoff}) "
                     f"(route: {len(route_result['path'])} cells, cost: {route_result['cost']})",
                     "delivery"
                 )
@@ -167,21 +172,43 @@ class SimulationEngine:
                 drone.position = drone.route[drone.route_idx]
                 drone.battery -= self.rng.uniform(1.5, 3.0)
                 drone.battery = max(0, drone.battery)
-            else:
-                # Reached end of route
-                if drone.delivery_id is not None:
+                
+                # Check if pickup cell reached
+                if drone.route_idx == drone.pickup_idx and drone.delivery_id is not None:
                     for d in self.deliveries:
-                        if d.delivery_id == drone.delivery_id:
+                        if d.delivery_id == drone.delivery_id and d.status == "assigned":
+                            d.status = "in_transit"
+                            self._log(
+                                f"{drone.drone_id} picked up Delivery {d.delivery_id} "
+                                f"at {d.pickup}. Now en route to {d.dropoff}.",
+                                "delivery"
+                            )
+                            break
+
+                # Check if dropoff cell reached
+                if drone.route_idx == drone.dropoff_idx and drone.delivery_id is not None:
+                    for d in self.deliveries:
+                        if d.delivery_id == drone.delivery_id and d.status != "completed":
                             d.status = "completed"
                             self._log(
-                                f"Delivery {d.delivery_id} completed by {drone.drone_id}.",
+                                f"Delivery {d.delivery_id} COMPLETED! "
+                                f"{drone.drone_id} delivered to {d.dropoff}.",
                                 "success"
                             )
                             break
+                            
+            else:
+                # Reached end of route (Back at hub)
+                self._log(
+                    f"{drone.drone_id} returned to hub {drone.home_hub}.",
+                    "info"
+                )
                 drone.status = "idle"
                 drone.delivery_id = None
                 drone.route = []
                 drone.route_idx = 0
+                drone.pickup_idx = -1
+                drone.dropoff_idx = -1
 
     def _activate_no_fly(self, row: int, col: int):
         """Activate a no-fly zone at the given cell."""
@@ -192,7 +219,14 @@ class SimulationEngine:
         )
 
     def _reroute_affected(self):
-        """Reroute any drone whose remaining path crosses a no-fly cell."""
+        """Reroute any drone whose remaining path crosses a no-fly cell.
+        
+        Rebuilds the correct multi-segment route based on where the drone
+        is in the delivery lifecycle:
+          - Pre-pickup:  current_pos → pickup → dropoff → hub
+          - Carrying:    current_pos → dropoff → hub
+          - Returning:   current_pos → hub
+        """
         for drone in self.drones:
             if drone.status not in ("en_route", "returning"):
                 continue
@@ -201,27 +235,81 @@ class SimulationEngine:
             if not blocked:
                 continue
 
-            # Determine goal: dropoff → hub
-            goal = drone.route[-1] if drone.route else drone.home_hub
-            new_route = astar(drone.position, goal, self.grid)
-            if new_route["found"]:
-                drone.route = new_route["path"]
-                drone.route_idx = 0
-                self._log(
-                    f"{drone.drone_id} rerouted successfully "
-                    f"(new path: {len(new_route['path'])} cells).",
-                    "reroute"
-                )
-            else:
-                drone.status = "grounded"
+            # Find the delivery associated with this drone
+            delivery = None
+            if drone.delivery_id is not None:
                 for d in self.deliveries:
                     if d.delivery_id == drone.delivery_id:
-                        d.status = "failed"
+                        delivery = d
                         break
-                self._log(
-                    f"{drone.drone_id} cannot reach destination safely — grounded.",
-                    "error"
+
+            # Build the correct multi-segment reroute
+            if drone.status == "returning" or delivery is None:
+                # Just go home
+                new_route = astar(drone.position, drone.home_hub, self.grid)
+                if new_route["found"]:
+                    drone.route = new_route["path"]
+                    drone.route_idx = 0
+                    drone.pickup_idx = -1
+                    drone.dropoff_idx = -1
+                    self._log(
+                        f"{drone.drone_id} rerouted to hub "
+                        f"(new path: {len(new_route['path'])} cells).",
+                        "reroute"
+                    )
+                else:
+                    self._ground_drone(drone)
+            elif delivery.status == "assigned":
+                # Haven't picked up yet — rebuild: pos → pickup → dropoff → hub
+                reroute = plan_delivery_route(
+                    drone.position, delivery.pickup,
+                    delivery.dropoff, self.grid
                 )
+                if reroute["found"]:
+                    # Append return-to-hub segment
+                    ret = astar(delivery.dropoff, drone.home_hub, self.grid)
+                    if ret["found"]:
+                        full_path = reroute["path"] + ret["path"][1:]
+                        drone.route = full_path
+                        drone.route_idx = 0
+                        drone.pickup_idx = reroute.get("pickup_idx", -1)
+                        drone.dropoff_idx = reroute.get("dropoff_idx", -1)
+                        self._log(
+                            f"{drone.drone_id} rerouted to pickup {delivery.pickup} "
+                            f"(new path: {len(full_path)} cells).",
+                            "reroute"
+                        )
+                    else:
+                        self._ground_drone(drone, delivery)
+                else:
+                    self._ground_drone(drone, delivery)
+            elif delivery.status == "in_transit":
+                # Already picked up — rebuild: pos → dropoff → hub
+                seg1 = astar(drone.position, delivery.dropoff, self.grid)
+                seg2 = astar(delivery.dropoff, drone.home_hub, self.grid)
+                if seg1["found"] and seg2["found"]:
+                    full_path = seg1["path"] + seg2["path"][1:]
+                    drone.route = full_path
+                    drone.route_idx = 0
+                    drone.pickup_idx = -1  # Already picked up
+                    drone.dropoff_idx = len(seg1["path"]) - 1
+                    self._log(
+                        f"{drone.drone_id} rerouted to dropoff {delivery.dropoff} "
+                        f"(new path: {len(full_path)} cells).",
+                        "reroute"
+                    )
+                else:
+                    self._ground_drone(drone, delivery)
+
+    def _ground_drone(self, drone, delivery=None):
+        """Ground a drone and fail its delivery."""
+        drone.status = "grounded"
+        if delivery:
+            delivery.status = "failed"
+        self._log(
+            f"{drone.drone_id} cannot reach destination safely — grounded.",
+            "error"
+        )
 
     def _inject_anomaly(self, drone_id: str, anomaly_type: str):
         """Inject an anomaly into a specific drone."""
@@ -314,7 +402,7 @@ class SimulationEngine:
             completed = sum(1 for d in self.deliveries if d.status == "completed")
             delayed = sum(1 for d in self.deliveries if d.status == "delayed")
             failed = sum(1 for d in self.deliveries if d.status == "failed")
-            pending = sum(1 for d in self.deliveries if d.status in ("pending", "in_transit"))
+            pending = sum(1 for d in self.deliveries if d.status in ("pending", "assigned", "in_transit"))
             self._log(
                 f"Simulation complete. {completed} completed, "
                 f"{delayed} delayed, {failed} failed, {pending} in-progress.",

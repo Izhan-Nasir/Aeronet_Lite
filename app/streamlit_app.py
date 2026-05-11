@@ -100,12 +100,18 @@ st.markdown("""
         color: white; padding: 0.3rem 1rem; border-radius: 20px;
         font-weight: 600; font-size: 1.1rem;
     }
-    /* Disable Streamlit's fade/stale effect during Auto-Play */
-    .stPlotlyChart, [data-testid="stPlotlyChart"], [data-testid="stVerticalBlock"] {
+    /* Disable Streamlit's stale-element fade during Auto-Play */
+    [data-stale="true"] {
         opacity: 1 !important;
-        filter: none !important;
-        transition: none !important;
-        animation: none !important;
+    }
+    /* Fix broken Material Symbols icon rendering in expanders */
+    [data-testid="stExpanderToggleIcon"] {
+        overflow: hidden !important;
+        width: 20px !important;
+        height: 20px !important;
+        display: inline-block !important;
+        font-size: 20px !important;
+        line-height: 20px !important;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -184,7 +190,7 @@ def build_grid_figure(sim: SimulationEngine, step: int):
                 color = "rgba(44,62,80,0.85)"
 
             fig.add_shape(
-                type="rect", x0=c, y0=9-r, x1=c+1, y1=10-r,
+                type="rect", x0=c, y0=r, x1=c+1, y1=r+1,
                 fillcolor=color, line=dict(color="#c0c8d8", width=1),
                 layer="below",
             )
@@ -202,7 +208,7 @@ def build_grid_figure(sim: SimulationEngine, step: int):
                 label = "NFZ"; font_color = "#fff"
 
             fig.add_annotation(
-                x=c+0.5, y=9.5-r, text=label, showarrow=False,
+                x=c+0.5, y=r+0.5, text=label, showarrow=False,
                 font=dict(size=9, color=font_color, family="Inter"),
             )
 
@@ -212,7 +218,7 @@ def build_grid_figure(sim: SimulationEngine, step: int):
     for d in snapshot["drones"]:
         r, c = d["pos"]
         drone_x.append(c + 0.5)
-        drone_y.append(9.5 - r)
+        drone_y.append(r + 0.5)
         emoji = STATUS_EMOJI.get(d["status"], "🟡")
         drone_text.append(f"{emoji} {d['id']}<br>🔋{d['battery']:.0f}%")
         if d["anomaly"]:
@@ -235,6 +241,41 @@ def build_grid_figure(sim: SimulationEngine, step: int):
             hovertext=drone_text, hoverinfo="text",
             name="Drones",
         ))
+    # Active Pickups
+    pick_x, pick_y, pick_text = [], [], []
+    for d in snapshot["deliveries"]:
+        if d["status"] == "assigned":
+            r, c = d["pickup"]
+            pick_x.append(c + 0.5)
+            pick_y.append(r + 0.5)
+            pick_text.append(f"📦 Pickup: Delivery {d['id']}")
+
+    if pick_x:
+        fig.add_trace(go.Scatter(
+            x=pick_x, y=pick_y, mode="markers",
+            marker=dict(size=12, color="#f39c12", symbol="square",
+                        line=dict(width=2, color="white")),
+            hovertext=pick_text, hoverinfo="text",
+            name="Pickups",
+        ))
+
+    # Active Destinations
+    dest_x, dest_y, dest_text = [], [], []
+    for d in snapshot["deliveries"]:
+        if d["status"] in ("assigned", "in_transit"):
+            r, c = d["dropoff"]
+            dest_x.append(c + 0.5)
+            dest_y.append(r + 0.5)
+            dest_text.append(f"🎯 Dropoff: Delivery {d['id']}")
+
+    if dest_x:
+        fig.add_trace(go.Scatter(
+            x=dest_x, y=dest_y, mode="markers",
+            marker=dict(size=14, color="#e74c3c", symbol="x",
+                        line=dict(width=2, color="#c0392b")),
+            hovertext=dest_text, hoverinfo="text",
+            name="Destinations",
+        ))
 
     # Active routes
     colors_route = px.colors.qualitative.Set2
@@ -244,7 +285,7 @@ def build_grid_figure(sim: SimulationEngine, step: int):
             remaining = route[d["route_idx"]:]
             if len(remaining) > 1:
                 rx = [c + 0.5 for _, c in remaining]
-                ry = [9.5 - r for r, _ in remaining]
+                ry = [r + 0.5 for r, _ in remaining]
                 fig.add_trace(go.Scatter(
                     x=rx, y=ry, mode="lines",
                     line=dict(color=colors_route[i % len(colors_route)],
@@ -257,7 +298,7 @@ def build_grid_figure(sim: SimulationEngine, step: int):
         width=580, height=580,
         xaxis=dict(range=[0, 10], dtick=1, showgrid=False,
                    zeroline=False, title="Column"),
-        yaxis=dict(range=[0, 10], dtick=1, showgrid=False,
+        yaxis=dict(range=[10, 0], dtick=1, showgrid=False,
                    zeroline=False, title="Row"),
         plot_bgcolor="white",
         margin=dict(l=40, r=20, t=40, b=40),
@@ -281,7 +322,7 @@ def delivery_status_chart(sim):
         return None
     counts = pd.Series(statuses).value_counts()
     colors_map = {
-        "completed": "#27ae60", "in_transit": "#2980b9",
+        "completed": "#27ae60", "in_transit": "#2980b9", "assigned": "#8e44ad",
         "pending": "#bdc3c7", "delayed": "#f39c12", "failed": "#e74c3c",
     }
     fig = go.Figure(go.Pie(
@@ -617,18 +658,19 @@ def main():
 
     # ── Demand Heatmap ──────────────────────────────────────────
     if step >= 1:
-        with st.expander("🗺️ Demand Heatmap", expanded=False):
-            demand_data = np.array([
-                [sim.grid[r][c].demand for c in range(10)] for r in range(10)
-            ])
-            fig_heat = px.imshow(
-                demand_data, color_continuous_scale="YlOrRd",
-                title="<b>Delivery Demand by Cell</b>"
-            )
-            fig_heat.update_xaxes(title_text="Column (0-9)")
-            fig_heat.update_yaxes(title_text="Row (0-9)")
-            fig_heat.update_layout(height=450, margin=dict(l=40, r=20, t=50, b=40))
-            st.plotly_chart(fig_heat, use_container_width=False)
+        st.markdown("---")
+        st.markdown("### 🗺️ Demand Heatmap")
+        demand_data = np.array([
+            [sim.grid[r][c].demand for c in range(10)] for r in range(10)
+        ])
+        fig_heat = px.imshow(
+            demand_data, color_continuous_scale="YlOrRd",
+            title="<b>Delivery Demand by Cell</b>"
+        )
+        fig_heat.update_xaxes(title_text="Column (0-9)")
+        fig_heat.update_yaxes(title_text="Row (0-9)")
+        fig_heat.update_layout(height=450, margin=dict(l=40, r=20, t=50, b=40))
+        st.plotly_chart(fig_heat, use_container_width=False)
 
     # ── Auto-play ticker (MUST BE AT END) ───────────────────────
     if st.session_state.auto_play and st.session_state.sim_step < 20:
