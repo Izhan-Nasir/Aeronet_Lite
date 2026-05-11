@@ -1,0 +1,24 @@
+# Python artifacts
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+env/
+
+# Large datasets and media
+*.bag
+*.mat
+data/raw/processed/
+data/raw/*.csv
+!data/raw/uav_telemetry.csv
+!data/raw/test.csv
+!data/raw/train.csv
+!data/raw/sampleSubmission.csv
+!data/raw/uscitypopdensity.csv
+
+# Keep debug logs out
+debug_ml.txt
+
+# Streamlit config (optional to ignore, but often personal)
+.streamlit/
